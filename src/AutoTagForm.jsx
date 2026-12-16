@@ -27,6 +27,7 @@ export default class AutoTagForm extends React.Component {
       requiredTokenCardinality: 2,
       maxTokenCardinality: 2,
       separators: " _./\\[]",
+      token_filter: "",
       tagValuesMap: new Map(),
       selectedItemType: null,  // The currently selected item type from dropdown
       availableTypes: [],      // Available item types for this selection
@@ -46,6 +47,7 @@ export default class AutoTagForm extends React.Component {
     this.toggleUnmapped = this.toggleUnmapped.bind(this);
     this.handleChangeRequiredTokenCardinality = this.handleChangeRequiredTokenCardinality.bind(this);
     this.handleChangeSeparator = this.handleChangeSeparator.bind(this);
+    this.handleChangeTokenFilter = this.handleChangeTokenFilter.bind(this);
     this.handleChangeItemType = this.handleChangeItemType.bind(this);
 
   }
@@ -112,7 +114,7 @@ export default class AutoTagForm extends React.Component {
     return tokenValue.length > 0
   }
 
-  addOrUpdateToken(tagValuesMap, tokenMap, value) {
+  addOrUpdateToken(tagValuesMap, tokenMap, value, position) {
 
     let token;
 
@@ -123,9 +125,19 @@ export default class AutoTagForm extends React.Component {
       token = tokenMap.get(value);
       token.increment();
 
+      // Token with negative positon are from the file path
+      // Tokens from image name are positive
+      if ((position >= 0 && token.position >= 0) || (position < 0 && token.position < 0)) {
+        // same sign, we take the smallest position
+        token.position = Math.min(token.position, position);
+      } else {
+        // different sign, priority to image name token (position becomes >= 0)
+        token.position = Math.max(token.position, position);
+      }
+
     // Otherwise, create the entry and do any token -> tag matching
     } else {
-      token = new Token(value);
+      token = new Token(value, position);
       tokenMap.set(value, token);
 
       // When a token is first added, attempt to match it to tags
@@ -154,16 +166,22 @@ export default class AutoTagForm extends React.Component {
     const regexPattern = RegExp(`[${escapedString}]+`);
 
 
-    const allTokens = new Set();
-    // Split and add tokens from item.clientPath (for images)
-    item.clientPath.split(regexPattern).forEach(value => allTokens.add(value));
+    // Map each unique token to its earliest position within the path/name
+    const allTokens = new Map();
+    const addTokens = (str, isClientPath) => str.split(regexPattern).forEach((value, i) => {
+      if (!allTokens.has(value) || (!isClientPath && i < allTokens.get(value))) {
+        allTokens.set(value, isClientPath ? -99999 + i : i);
+      }
+    });
     // Split and add tokens from item.name
-    item.name.split(regexPattern).forEach(value => allTokens.add(value));
+    addTokens(item.name, false);
+    // Split and add tokens from item.clientPath (for images)
+    addTokens(item.clientPath, true);
 
     // Process each unique token
     let itemTokens = new Set();
-    allTokens.forEach(value =>
-      itemTokens.add(this.addOrUpdateToken(tagValuesMap, tokenMap, value))
+    allTokens.forEach((position, value) =>
+      itemTokens.add(this.addOrUpdateToken(tagValuesMap, tokenMap, value, position))
     );
 
     // Return the set of tokens that are present on this item
@@ -362,7 +380,13 @@ export default class AutoTagForm extends React.Component {
       item.checkedTags = intersection(item.tags, unmappedTags);
 
     });
-    return [items, tokenMap, unmappedTags];
+    // Order tokens by position in the name, then alphabetically
+    const sortedTokenMap = new Map([...tokenMap].sort(
+      (a, b) =>  // First per position, then if it's not -1 (aka filename) sort alphabetically
+        a[1].position - b[1].position || a[0].localeCompare(b[0])
+    ));
+    unmappedTags = new Set([...unmappedTags].sort((a, b) => a.value.localeCompare(b.value)));
+    return [items, sortedTokenMap, unmappedTags];
   }
 
   componentDidMount() {
@@ -732,7 +756,6 @@ export default class AutoTagForm extends React.Component {
 
     let items = this.state.items;
     let tagValuesMap = this.state.tagValuesMap;
-    tokenMap, unmappedTags;
 
     // Recompute the item tokens
     const res = this.initialize_tokens(items, tagValuesMap);
@@ -750,24 +773,38 @@ export default class AutoTagForm extends React.Component {
 
   }
 
+  handleChangeTokenFilter(value) {
+    this.setState({token_filter: value});
+  }
+
   filteredTokenMap() {
     // Filter out any tokens that do not meet the requirements
     // Requirements for inclusion:
     // 1) Matches an existing tag value
     // 2) Is present on required number of items
+    const filter = this.state.token_filter.toLowerCase();
     let tokenMap = new Map([...this.state.tokenMap].filter(kv => {
       let token = kv[1];
       return (
 
-        token.possible.size > 0 ||
-        (
-          token.count >= this.state.requiredTokenCardinality &&
-          this.tokenValueCheck(token.value)
+        token.value.toLowerCase().includes(filter) &&
+        (token.possible.size > 0 ||
+          (
+            token.count >= this.state.requiredTokenCardinality &&
+            this.tokenValueCheck(token.value)
+          )
         )
       )
 
     }));
     return tokenMap;
+  }
+
+  filteredUnmappedTags() {
+    const filter = this.state.token_filter.toLowerCase();
+    return new Set([...this.state.unmappedTags].filter(
+      tag => tag.value.toLowerCase().includes(filter)
+    ));
   }
 
   render() {
@@ -782,6 +819,8 @@ export default class AutoTagForm extends React.Component {
                         refreshForm={this.refreshForm}
                         separators={this.state.separators}
                         handleChangeSeparator={this.handleChangeSeparator}
+                        token_filter={this.state.token_filter}
+                        handleChangeTokenFilter={this.handleChangeTokenFilter}
                         itemType={this.state.selectedItemType}
                         availableTypes={this.state.availableTypes}
                         selectedItemType={this.state.selectedItemType}
@@ -790,7 +829,7 @@ export default class AutoTagForm extends React.Component {
 
         <AutoTagTable tokenMap={this.filteredTokenMap()}
                       items={this.state.items}
-                      unmappedTags={this.state.unmappedTags}
+                      unmappedTags={this.filteredUnmappedTags()}
                       showUnmapped={this.state.showUnmapped}
                       requiredTokenCardinality={this.state.requiredTokenCardinality}
                       cellCheckedChange={this.cellCheckedChange}
